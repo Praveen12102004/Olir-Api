@@ -177,10 +177,59 @@ def test_html_xss_strip_and_url_ssrf_protection() -> None:
 
 def test_ocr_missing_binary_fails_honestly() -> None:
     src = _build_text_pdf(["Scanned Test"])
-    with patch("app.engines.pdf.convert_ops.shutil.which", return_value=None):
+    with (
+        patch("app.engines.pdf.convert_ops.shutil.which", return_value=None),
+        patch("app.engines.pdf.convert_ops._load_rapidocr_engine", return_value=None),
+        patch("app.engines.pdf.convert_ops._extract_windows_winrt_ocr_lines", return_value=None),
+    ):
         with pytest.raises(ServiceUnavailableError) as exc_info:
             PDFConvertService.ocr_pdf(src)
         assert exc_info.value.error_code == "OCR_ENGINE_UNAVAILABLE"
+
+
+def test_rapidocr_page_words_and_searchable_pdf() -> None:
+    from PIL import ImageDraw, ImageFont
+
+    img = Image.new("RGB", (900, 280), "white")
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default(size=24)
+    draw.text((60, 50), "VAPT SECURITY REPORT", fill="black", font=font)
+    draw.text((60, 140), "APRIL - 2024 EDITION", fill="black", font=font)
+    img_buf = io.BytesIO()
+    img.save(img_buf, format="PNG")
+
+    # 1. Verify default host OCR (WinRT on Windows, RapidOCR elsewhere) recognizes fast & accurately
+    fast_res = PDFConvertService.ocr_page_image_words(img_buf.getvalue())
+    assert fast_res["line_count"] >= 2
+    fast_joined = " ".join(str(line["text"]).upper() for line in fast_res["lines"])
+    assert "SECURITY" in fast_joined or "REPORT" in fast_joined
+    assert "2024" in fast_joined
+
+    # 2. Explicitly verify RapidOCR fallback path cleanly even when WinRT returns None
+    with patch("app.engines.pdf.convert_ops._extract_windows_winrt_ocr_lines", return_value=None):
+        page_res = PDFConvertService.ocr_page_image_words(img_buf.getvalue())
+    assert page_res["engine_used"] == "rapidocr-onnxruntime"
+    assert page_res["line_count"] >= 2
+    joined = " ".join(str(line["text"]).upper() for line in page_res["lines"])
+    assert "VAPT" in joined or "SECURITY" in joined
+    assert "APRIL" in joined or "2024" in joined
+    for line in page_res["lines"]:
+        assert 0.0 <= float(line["x"]) <= 1.0
+        assert 0.0 <= float(line["y"]) <= 1.0
+        assert 0.0 < float(line["width"]) <= 1.0
+
+    # 3. Render image-only PDF (zero native text objects) and run ocr_pdf cleanly
+    pdf_from_img_art, _ = PDFConvertService.images_to_pdf([img_buf.getvalue()])
+    raw_reader = pypdf.PdfReader(io.BytesIO(pdf_from_img_art.data))
+    assert (raw_reader.pages[0].extract_text() or "").strip() == ""
+
+    with patch("app.engines.pdf.convert_ops.shutil.which", return_value=None):
+        ocr_art, ocr_meta = PDFConvertService.ocr_pdf(pdf_from_img_art.data)
+    assert ocr_meta["page_count"] == 1
+    assert ocr_meta["recognized_lines"] >= 2
+    ocr_reader = pypdf.PdfReader(io.BytesIO(ocr_art.data))
+    extracted = (ocr_reader.pages[0].extract_text() or "").upper()
+    assert "REPORT" in extracted or "SECURITY" in extracted or "2024" in extracted
 
 
 def test_compare_qa_intelligence_and_sign() -> None:

@@ -173,6 +173,11 @@ async def scanner_room_websocket(
     settings = websocket.app.state.settings
     storage = websocket.app.state.storage_provider
 
+    origin = websocket.headers.get("origin")
+    if origin is not None and origin.rstrip("/") not in settings.allowed_origins:
+        await websocket.close(code=1008)
+        return
+
     try:
         async with db_manager.session_factory() as session:
             await ScannerService(storage=storage, settings=settings).verify_room_token(
@@ -185,11 +190,17 @@ async def scanner_room_websocket(
         return
 
     await websocket.accept()
-    await scanner_ws_hub.register(room_id, websocket)
+    registered = await scanner_ws_hub.register(room_id, websocket, max_sockets=8)
+    if not registered:
+        await websocket.close(code=1013)
+        return
     try:
         await websocket.send_json({"type": "connected", "room_id": str(room_id)})
         while True:
             msg = await websocket.receive_text()
+            if len(msg) > 256:
+                await websocket.close(code=1009)
+                return
             if msg == "ping":
                 await websocket.send_text("pong")
     except WebSocketDisconnect:

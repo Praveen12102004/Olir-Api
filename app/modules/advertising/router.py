@@ -2,9 +2,10 @@
 
 import uuid
 
-from fastapi import APIRouter, Query, Request, status
+from fastapi import APIRouter, Query, Request, Response, status
 
 from app.api.dependencies import AppSettings, DbSession
+from app.core.cache import public_response_cache
 from app.core.exceptions import ForbiddenError
 from app.modules.advertising.schemas import (
     AdminAdsOverviewResponse,
@@ -40,14 +41,26 @@ router = APIRouter(tags=["Advertising"])
 )
 async def get_public_ad_slot(
     placement: PlacementStage,
+    response: Response,
     db_session: DbSession,
+    settings: AppSettings,
     surface_path: str = Query(default="/", max_length=128),
 ) -> PublicAdSlotResponse:
-    return await AdvertisingService().get_slot_creative(
+    ttl = min(10, settings.public_read_cache_ttl_seconds)
+    cache_key = f"ads:{placement}:{surface_path}"
+    cached = public_response_cache.get(cache_key) if ttl > 0 else None
+    if isinstance(cached, PublicAdSlotResponse):
+        response.headers["Cache-Control"] = f"public, max-age={ttl}, stale-while-revalidate=30"
+        return cached
+    data = await AdvertisingService().get_slot_creative(
         db_session,
         placement=placement,
         surface_path=surface_path,
     )
+    if ttl > 0:
+        public_response_cache.set(cache_key, data, ttl_seconds=ttl)
+        response.headers["Cache-Control"] = f"public, max-age={ttl}, stale-while-revalidate=30"
+    return data
 
 
 @router.post(
@@ -172,12 +185,14 @@ async def admin_create_campaign(
     admin: AdminCsrfAuth,
     db_session: DbSession,
 ) -> AdminCampaignSummaryResponse:
-    return await AdvertisingService().create_campaign(
+    res = await AdvertisingService().create_campaign(
         db_session,
         payload=payload,
         admin_user_id=admin.user.id,
         ip_address=extract_safe_client_ip(request),
     )
+    public_response_cache.invalidate_prefix("ads:")
+    return res
 
 
 @router.post(
@@ -191,12 +206,14 @@ async def admin_approve_campaign(
     admin: AdminCsrfAuth,
     db_session: DbSession,
 ) -> AdminCampaignSummaryResponse:
-    return await AdvertisingService().approve_campaign(
+    res = await AdvertisingService().approve_campaign(
         db_session,
         campaign_id=campaign_id,
         admin_user_id=admin.user.id,
         ip_address=extract_safe_client_ip(request),
     )
+    public_response_cache.invalidate_prefix("ads:")
+    return res
 
 
 @router.post(
@@ -218,6 +235,7 @@ async def admin_reject_campaign(
         admin_user_id=admin.user.id,
         ip_address=extract_safe_client_ip(request),
     )
+    public_response_cache.invalidate_prefix("ads:")
     return MessageResponse(message="Campaign rejected.")
 
 
@@ -240,6 +258,7 @@ async def admin_update_campaign(
         admin_user_id=admin.user.id,
         ip_address=extract_safe_client_ip(request),
     )
+    public_response_cache.invalidate_prefix("ads:")
     return MessageResponse(message="Campaign updated.")
 
 
@@ -260,4 +279,5 @@ async def admin_delete_campaign(
         admin_user_id=admin.user.id,
         ip_address=extract_safe_client_ip(request),
     )
+    public_response_cache.invalidate_prefix("ads:")
     return MessageResponse(message="Campaign removed.")

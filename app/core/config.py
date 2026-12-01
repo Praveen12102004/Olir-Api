@@ -66,14 +66,29 @@ class Settings(BaseSettings):
     cookie_samesite: Literal["lax", "strict", "none"] = "lax"
     cookie_domain: str | None = None
 
-    # Abuse protection
+    # Abuse protection & scale concurrency
     rate_limit_auth_per_minute: int = Field(default=20, ge=1, le=600)
+    rate_limit_api_per_minute: int = Field(default=180, ge=20, le=10000)
+    rate_limit_max_buckets: int = Field(default=100_000, ge=500, le=2_000_000)
+    trust_proxy_headers: bool = False
+    trusted_proxy_cidrs: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [
+            "127.0.0.1/32",
+            "::1/128",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+        ]
+    )
+    public_read_cache_ttl_seconds: int = Field(default=10, ge=0, le=300)
 
     # Storage & Processing Limits (Milestone 1+)
     storage_backend: Literal["local", "azure_blob"] = "local"
     local_storage_root: str = Field(default="./storage", min_length=1)
     worker_mode: Literal["subprocess", "celery"] = "subprocess"
     redis_url: str = Field(default="redis://127.0.0.1:6379/0", min_length=1)
+    max_concurrent_workers: int = Field(default=6, ge=1, le=64)
+    worker_queue_timeout_seconds: float = Field(default=3.0, ge=0.2, le=30.0)
     azure_storage_account_url: str | None = None
     azure_storage_container: str = "pdfolir-private"
     download_signing_secret: SecretStr | None = None

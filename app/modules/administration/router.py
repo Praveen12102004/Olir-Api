@@ -2,9 +2,10 @@
 
 import uuid
 
-from fastapi import APIRouter, Query, Request, status
+from fastapi import APIRouter, Query, Request, Response, status
 
-from app.api.dependencies import DbSession
+from app.api.dependencies import AppSettings, DbSession
+from app.core.cache import public_response_cache
 from app.modules.administration.schemas import (
     AdminPlatformOverviewResponse,
     AdminRevenueOverviewResponse,
@@ -37,8 +38,21 @@ router = APIRouter(tags=["Administration"])
     response_model=PublicPlatformConfigResponse,
     summary="Fetch public platform flags, ad maintenance states, and dynamic tools",
 )
-async def get_public_platform_config(db_session: DbSession) -> PublicPlatformConfigResponse:
-    return await AdministrationService().get_public_config(db_session)
+async def get_public_platform_config(
+    response: Response,
+    db_session: DbSession,
+    settings: AppSettings,
+) -> PublicPlatformConfigResponse:
+    ttl = settings.public_read_cache_ttl_seconds
+    cached = public_response_cache.get("platform:config") if ttl > 0 else None
+    if isinstance(cached, PublicPlatformConfigResponse):
+        response.headers["Cache-Control"] = f"public, max-age={ttl}, stale-while-revalidate=60"
+        return cached
+    data = await AdministrationService().get_public_config(db_session)
+    if ttl > 0:
+        public_response_cache.set("platform:config", data, ttl_seconds=ttl)
+        response.headers["Cache-Control"] = f"public, max-age={ttl}, stale-while-revalidate=60"
+    return data
 
 
 @router.get(
@@ -76,12 +90,14 @@ async def admin_update_controls(
     admin: AdminCsrfAuth,
     db_session: DbSession,
 ) -> PlatformControlResponse:
-    return await AdministrationService().update_controls(
+    res = await AdministrationService().update_controls(
         db_session,
         payload=payload,
         admin_user_id=admin.user.id,
         ip_address=extract_safe_client_ip(request),
     )
+    public_response_cache.clear()
+    return res
 
 
 @router.get(
@@ -108,12 +124,14 @@ async def admin_create_feature(
     admin: AdminCsrfAuth,
     db_session: DbSession,
 ) -> PlatformFeatureResponse:
-    return await AdministrationService().create_feature(
+    res = await AdministrationService().create_feature(
         db_session,
         payload=payload,
         admin_user_id=admin.user.id,
         ip_address=extract_safe_client_ip(request),
     )
+    public_response_cache.invalidate_prefix("platform:")
+    return res
 
 
 @router.patch(
@@ -128,13 +146,15 @@ async def admin_update_feature(
     admin: AdminCsrfAuth,
     db_session: DbSession,
 ) -> PlatformFeatureResponse:
-    return await AdministrationService().update_feature(
+    res = await AdministrationService().update_feature(
         db_session,
         feature_id=feature_id,
         payload=payload,
         admin_user_id=admin.user.id,
         ip_address=extract_safe_client_ip(request),
     )
+    public_response_cache.invalidate_prefix("platform:")
+    return res
 
 
 @router.delete(
@@ -154,6 +174,7 @@ async def admin_delete_feature(
         admin_user_id=admin.user.id,
         ip_address=extract_safe_client_ip(request),
     )
+    public_response_cache.invalidate_prefix("platform:")
     return MessageResponse(message="Feature deleted.")
 
 

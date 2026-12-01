@@ -12,7 +12,7 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from PIL import Image
 
@@ -314,6 +314,16 @@ def _execute_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
         )
         artifacts.append(art)
         inspection_meta = meta
+    elif operation == "zip_to_pdf":
+        from app.engines.pdf.convert_ops import PDFConvertService
+
+        art, meta = PDFConvertService.zip_to_pdf(
+            inputs[0],
+            output_filename=str(params.get("output_filename") or "archive_bundle.pdf"),
+            max_pages=max_pdf_pages,
+        )
+        artifacts.append(art)
+        inspection_meta = meta
     elif operation == "images_to_pdf":
         from app.engines.pdf.convert_ops import PDFConvertService
 
@@ -345,6 +355,19 @@ def _execute_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
         )
         artifacts.append(art)
         inspection_meta = meta
+    elif operation == "ocr_page_words":
+        from app.engines.pdf.convert_ops import PDFConvertService
+
+        duration_ms = max(1, int((time.perf_counter() - started) * 1000))
+        return {
+            "status": "ok",
+            "duration_ms": duration_ms,
+            "inspection": PDFConvertService.ocr_page_image_words(
+                inputs[0],
+                max_bytes=max_upload_bytes,
+            ),
+            "artifacts": [],
+        }
     elif operation == "compare_pdfs":
         from app.engines.pdf.compare_and_qa import PDFCompareAndQAService
 
@@ -446,6 +469,110 @@ def _execute_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
         )
         artifacts.append(art)
         inspection_meta = meta
+    elif operation == "flatten_pdf":
+        from app.engines.pdf.optimize_repair import PDFOptimizeService
+
+        raw_mode = str(params.get("mode") or "visual")
+        mode_val: Literal["visual", "forms"] = "forms" if raw_mode == "forms" else "visual"
+        art, meta = PDFOptimizeService.flatten_pdf(
+            inputs[0],
+            mode=mode_val,
+            dpi=int(params.get("dpi") or 150),
+            output_filename=str(params.get("output_filename") or "flattened.pdf"),
+            max_pages=max_pdf_pages,
+        )
+        artifacts.append(art)
+        inspection_meta = meta
+    elif operation == "fit_target_size":
+        from app.engines.pdf.optimize_repair import PDFOptimizeService
+
+        art, meta = PDFOptimizeService.fit_target_size_pdf(
+            inputs[0],
+            target_kb=int(params.get("target_kb") or 200),
+            normalize_a4_portrait=bool(params.get("normalize_a4_portrait", False)),
+            auto_rotate_landscape=bool(params.get("auto_rotate_landscape", False)),
+            flatten_layers=bool(params.get("flatten_layers", False)),
+            output_filename=str(params.get("output_filename") or "portal_fitted.pdf"),
+            max_pages=max_pdf_pages,
+        )
+        artifacts.append(art)
+        inspection_meta = meta
+    elif operation == "smart_clean":
+        from app.engines.pdf.optimize_repair import PDFOptimizeService
+
+        raw_action = str(params.get("action") or "remove_blanks")
+        clean_action: Literal["remove_blanks", "duplex_collate", "two_up_booklet"]
+        if raw_action == "duplex_collate":
+            clean_action = "duplex_collate"
+        elif raw_action == "two_up_booklet":
+            clean_action = "two_up_booklet"
+        else:
+            clean_action = "remove_blanks"
+        art, meta = PDFOptimizeService.smart_clean_and_booklet(
+            inputs,
+            action=clean_action,
+            reverse_backs=bool(params.get("reverse_backs", True)),
+            output_filename=str(params.get("output_filename") or "smart_cleaned.pdf"),
+            max_pages=max_pdf_pages,
+        )
+        artifacts.append(art)
+        inspection_meta = meta
+    elif operation == "safe_send_shield":
+        from app.engines.pdf.security_ops import PDFSecurityService
+
+        art, meta = PDFSecurityService.safe_send_shield(
+            inputs[0],
+            recipient_purpose=str(params.get("recipient_purpose") or "Authorized Recipient"),
+            scrub_pii=bool(params.get("scrub_pii", True)),
+            wipe_metadata=bool(params.get("wipe_metadata", True)),
+            flatten=bool(params.get("flatten", True)),
+            output_filename=str(params.get("output_filename") or "safe_shared.pdf"),
+            max_pages=max_pdf_pages,
+        )
+        artifacts.append(art)
+        inspection_meta = meta
+    elif operation == "chat_with_pdf":
+        from app.engines.pdf.compare_and_qa import PDFCompareAndQAService
+
+        duration_ms = max(1, int((time.perf_counter() - started) * 1000))
+        return {
+            "status": "ok",
+            "duration_ms": duration_ms,
+            "inspection": PDFCompareAndQAService.chat_with_pdf(
+                inputs[0],
+                question=str(params.get("question") or "Summarize the main topics"),
+                max_pages=max_pdf_pages,
+            ),
+            "artifacts": [],
+        }
+    elif operation == "generate_questions":
+        from app.engines.pdf.compare_and_qa import PDFCompareAndQAService
+
+        duration_ms = max(1, int((time.perf_counter() - started) * 1000))
+        return {
+            "status": "ok",
+            "duration_ms": duration_ms,
+            "inspection": PDFCompareAndQAService.generate_study_questions(
+                inputs[0],
+                max_questions=int(params.get("max_questions") or 8),
+                max_pages=max_pdf_pages,
+            ),
+            "artifacts": [],
+        }
+    elif operation == "extract_translation_segments":
+        from app.engines.pdf.compare_and_qa import PDFCompareAndQAService
+
+        duration_ms = max(1, int((time.perf_counter() - started) * 1000))
+        return {
+            "status": "ok",
+            "duration_ms": duration_ms,
+            "inspection": PDFCompareAndQAService.extract_translatable_segments(
+                inputs[0],
+                target_language=str(params.get("target_language") or "es"),
+                max_pages=max_pdf_pages,
+            ),
+            "artifacts": [],
+        }
     elif operation in {"watermark_pdf", "page_numbers"}:
         from app.engines.pdf.forms_and_sign import PDFFormsAndSignService
 

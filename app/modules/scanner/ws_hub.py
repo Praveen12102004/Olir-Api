@@ -15,9 +15,13 @@ class RoomBroadcastHub:
         self._rooms: dict[uuid.UUID, set[WebSocket]] = defaultdict(set)
         self._lock = asyncio.Lock()
 
-    async def register(self, room_id: uuid.UUID, ws: WebSocket) -> None:
+    async def register(self, room_id: uuid.UUID, ws: WebSocket, *, max_sockets: int = 8) -> bool:
         async with self._lock:
-            self._rooms[room_id].add(ws)
+            room_sockets = self._rooms[room_id]
+            if len(room_sockets) >= max_sockets:
+                return False
+            room_sockets.add(ws)
+            return True
 
     async def unregister(self, room_id: uuid.UUID, ws: WebSocket) -> None:
         async with self._lock:

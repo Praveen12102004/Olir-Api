@@ -2,9 +2,10 @@
 
 import uuid
 
-from fastapi import APIRouter, Query, Request, status
+from fastapi import APIRouter, Query, Request, Response, status
 
 from app.api.dependencies import AppSettings, DbSession
+from app.core.cache import public_response_cache
 from app.core.exceptions import ForbiddenError, ServiceUnavailableError
 from app.modules.administration.service import AdministrationService
 from app.modules.auth.dependencies import (
@@ -29,11 +30,23 @@ router = APIRouter(tags=["Reviews"])
     summary="List published community tool reviews and rating average",
 )
 async def list_public_reviews(
+    response: Response,
     db_session: DbSession,
+    settings: AppSettings,
     limit: int = Query(default=20, ge=1, le=50),
     offset: int = Query(default=0, ge=0),
 ) -> ReviewListResponse:
-    return await ReviewService().list_public_reviews(db_session, limit=limit, offset=offset)
+    ttl = settings.public_read_cache_ttl_seconds
+    cache_key = f"reviews:list:{limit}:{offset}"
+    cached = public_response_cache.get(cache_key) if ttl > 0 else None
+    if isinstance(cached, ReviewListResponse):
+        response.headers["Cache-Control"] = f"public, max-age={ttl}, stale-while-revalidate=60"
+        return cached
+    res = await ReviewService().list_public_reviews(db_session, limit=limit, offset=offset)
+    if ttl > 0:
+        public_response_cache.set(cache_key, res, ttl_seconds=ttl)
+        response.headers["Cache-Control"] = f"public, max-age={ttl}, stale-while-revalidate=60"
+    return res
 
 
 @router.post(
@@ -58,12 +71,14 @@ async def create_review(
             code="REVIEWS_DISABLED",
         )
 
-    return await ReviewService().submit_review(
+    res = await ReviewService().submit_review(
         db_session,
         payload=payload,
         pepper=settings.password_pepper.get_secret_value(),
         ip_address=extract_safe_client_ip(request),
     )
+    public_response_cache.invalidate_prefix("reviews:")
+    return res
 
 
 @router.get(
@@ -92,10 +107,12 @@ async def admin_moderate_review(
     admin: AdminCsrfAuth,
     db_session: DbSession,
 ) -> ReviewItemResponse:
-    return await ReviewService().moderate_review(
+    res = await ReviewService().moderate_review(
         db_session,
         review_id=review_id,
         payload=payload,
         admin_user_id=admin.user.id,
         ip_address=extract_safe_client_ip(request),
     )
+    public_response_cache.invalidate_prefix("reviews:")
+    return res

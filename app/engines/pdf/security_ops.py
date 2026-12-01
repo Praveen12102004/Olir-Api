@@ -3,6 +3,7 @@
 import io
 import logging
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -526,3 +527,92 @@ class PDFSecurityService:
             "total_sensitive_matches": len(suggested_terms),
             "has_metadata_risk": len(metadata_keys) > 0,
         }
+
+    @staticmethod
+    def safe_send_shield(
+        data: bytes,
+        *,
+        recipient_purpose: str,
+        scrub_pii: bool = True,
+        wipe_metadata: bool = True,
+        flatten: bool = True,
+        output_filename: str = "safe_shared.pdf",
+        max_pages: int = 200,
+    ) -> tuple[GeneratedArtifact, dict[str, Any]]:
+        """1-click Safe-Send: PII scrub + dated recipient watermark + metadata wipe + flatten."""
+        from app.engines.pdf.forms_and_sign import PDFFormsAndSignService
+        from app.engines.pdf.optimize_repair import PDFOptimizeService
+
+        cleaned_purpose = " ".join(recipient_purpose.split()).strip()
+        if len(cleaned_purpose) < 3 or len(cleaned_purpose) > 120:
+            raise BadRequestError(
+                "Recipient / Purpose label must be 3..120 characters.",
+                code="INVALID_PURPOSE_LABEL",
+            )
+
+        page_count = _count_pdf_pages_or_raise(data, max_pages=max_pages)
+        working = data
+        pii_scrubbed = 0
+
+        if scrub_pii:
+            pii_info = PDFSecurityService.inspect_pii_candidates(working, max_pages=max_pages)
+            terms = list(pii_info.get("suggested_terms") or [])
+            if terms:
+                redacted_art, red_meta = PDFSecurityService.redact_pdf(
+                    working,
+                    terms=terms,
+                    wipe_metadata=wipe_metadata,
+                    output_filename=output_filename,
+                    max_pages=max_pages,
+                )
+                working = redacted_art.data
+                pii_scrubbed = int(red_meta.get("matched_words_count", 0))
+
+        date_stamp = datetime.now(UTC).strftime("%Y-%m-%d")
+        watermark_label = f"COPY ONLY FOR: {cleaned_purpose.upper()} ({date_stamp})"
+        wm_art, _wm_meta = PDFFormsAndSignService.watermark_or_number_pdf(
+            working,
+            mode="watermark",
+            text_value=watermark_label,
+            output_filename=output_filename,
+            max_pages=max_pages,
+        )
+        working = wm_art.data
+
+        if wipe_metadata:
+            san_art, _san_meta = PDFSecurityService.sanitize_pdf(
+                working,
+                strip_javascript=True,
+                strip_embedded_files=True,
+                strip_metadata=True,
+                output_filename=output_filename,
+                max_pages=max_pages,
+            )
+            working = san_art.data
+
+        if flatten:
+            flat_art, _f_meta = PDFOptimizeService.flatten_pdf(
+                working,
+                mode="visual",
+                dpi=150,
+                output_filename=output_filename,
+                max_pages=max_pages,
+            )
+            working = flat_art.data
+
+        stem = Path(output_filename).stem or "safe_shared"
+        return (
+            make_artifact(
+                filename=f"{stem}.pdf",
+                mime_type="application/pdf",
+                data=working,
+                page_count=page_count,
+            ),
+            {
+                "watermark_text": watermark_label,
+                "pii_scrubbed_matches": pii_scrubbed,
+                "metadata_wiped": wipe_metadata,
+                "flattened_immutable": flatten,
+                "page_count": page_count,
+            },
+        )

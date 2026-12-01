@@ -66,14 +66,29 @@ _PUBLIC_OP_SPECS: dict[str, PublicOpSpec] = {
     "pdf_to_pdfa": PublicOpSpec("pdf_to_pdfa", "convert_office", 1, 1),
     "office_to_pdf": PublicOpSpec("office_to_pdf", "convert_office", 1, 1),
     "markup_to_pdf": PublicOpSpec("markup_to_pdf", "convert_office", 1, 1),
+    "zip_to_pdf": PublicOpSpec("zip_to_pdf", "convert_office", 1, 1),
     "images_to_pdf": PublicOpSpec("images_to_pdf", "convert_office", 1, 20),
     "url_to_pdf": PublicOpSpec("url_to_pdf", "convert_office", 0, 1),
     "ocr_pdf": PublicOpSpec("ocr_pdf", "ocr_pdf", 1, 1),
+    "ocr_page_words": PublicOpSpec("ocr_page_words", "ocr_pdf", 1, 1, analysis_only=True),
     "compare_pdfs": PublicOpSpec("compare_pdfs", "compare_pdfs", 2, 2),
     "inspect_pdf_health": PublicOpSpec("inspect_pdf_health", "pdf_qa", 1, 1, analysis_only=True),
     "extract_intelligence": PublicOpSpec(
         "extract_intelligence", "extract_intelligence", 1, 1, analysis_only=True
     ),
+    "chat_with_pdf": PublicOpSpec(
+        "chat_with_pdf", "extract_intelligence", 1, 1, analysis_only=True
+    ),
+    "generate_questions": PublicOpSpec(
+        "generate_questions", "extract_intelligence", 1, 1, analysis_only=True
+    ),
+    "extract_translation_segments": PublicOpSpec(
+        "extract_translation_segments", "ai_translate", 1, 1, analysis_only=True
+    ),
+    "flatten_pdf": PublicOpSpec("flatten_pdf", "flatten_pdf", 1, 1),
+    "fit_target_size": PublicOpSpec("fit_target_size", "compress_pdf", 1, 1),
+    "smart_clean": PublicOpSpec("smart_clean", "smart_clean", 1, 2),
+    "safe_send_shield": PublicOpSpec("safe_send_shield", "pii_shield", 1, 1),
     "inspect_forms": PublicOpSpec("inspect_forms", "pdf_forms", 1, 1, analysis_only=True),
     "fill_forms": PublicOpSpec("fill_forms", "pdf_forms", 1, 1),
     "sign_pdf": PublicOpSpec("sign_pdf", "sign_pdf", 1, 1),

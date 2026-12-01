@@ -42,11 +42,39 @@ def _build_scrubbed_worker_env(work_dir: Path) -> dict[str, str]:
 
 
 class SubprocessWorkerDispatcher:
-    """Isolates every untrusted PDF execution into a dedicated OS subprocess with timeout."""
+    """Isolates untrusted PDF tasks inside a bounded subprocess pool with timeouts."""
+
+    def __init__(
+        self,
+        *,
+        max_concurrent_workers: int = 6,
+        queue_timeout_seconds: float = 3.0,
+    ) -> None:
+        self._semaphore = asyncio.Semaphore(max(1, int(max_concurrent_workers)))
+        self._queue_timeout_seconds = max(0.2, float(queue_timeout_seconds))
 
     async def run_task(self, request: WorkerTaskRequest) -> WorkerTaskResult:
         if not request.input_blobs:
             raise ValueError("WorkerTaskRequest requires at least one input blob.")
+
+        try:
+            await asyncio.wait_for(
+                self._semaphore.acquire(),
+                timeout=self._queue_timeout_seconds,
+            )
+        except TimeoutError as exc:
+            raise ServiceUnavailableError(
+                "Document workers are temporarily at capacity under high traffic. "
+                "Please retry in a few seconds.",
+                code="PROCESSING_CAPACITY_BUSY",
+            ) from exc
+
+        try:
+            return await self._execute_subprocess(request)
+        finally:
+            self._semaphore.release()
+
+    async def _execute_subprocess(self, request: WorkerTaskRequest) -> WorkerTaskResult:
 
         with tempfile.TemporaryDirectory(prefix="pdfolir_wrk_") as raw_tmp:
             work_dir = Path(raw_tmp)

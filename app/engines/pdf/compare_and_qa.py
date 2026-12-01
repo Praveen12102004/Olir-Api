@@ -2,12 +2,16 @@
 
 import html
 import io
+import logging
+import math
+import os
 import re
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import diff_match_patch as dmp_module
+import httpx
 import pdfplumber
 import pikepdf
 import pypdfium2 as pdfium
@@ -18,7 +22,10 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.platypus import Flowable, Paragraph, SimpleDocTemplate, Spacer
 from reportlab.platypus import Image as RLImage
 
+from app.core.exceptions import BadRequestError
 from app.engines.pdf.operations import GeneratedArtifact, _open_unencrypted_reader, make_artifact
+
+logger = logging.getLogger(__name__)
 
 _URL_RE = re.compile(r"https?://[^\s<>\"')]+", re.IGNORECASE)
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -546,3 +553,341 @@ class PDFCompareAndQAService:
                 "after_qa": after_qa,
             },
         )
+
+    @staticmethod
+    def _extract_page_texts_with_ocr_fallback(
+        data: bytes,
+        *,
+        max_pages: int,
+        ocr_page_cap: int = 5,
+    ) -> tuple[list[tuple[int, str]], bool]:
+        """Extract text per page via pdfplumber, falling back to offline OCR for image scans."""
+        _open_unencrypted_reader(data, max_pages=max_pages)
+        pages_text: list[tuple[int, str]] = []
+        with pdfplumber.open(io.BytesIO(data)) as plumber_pdf:
+            for idx, p in enumerate(plumber_pdf.pages, start=1):
+                pages_text.append((idx, (p.extract_text() or "").strip()))
+
+        total_chars = sum(len(t) for _p, t in pages_text)
+        used_ocr = False
+        if total_chars < 40 and pages_text:
+            try:
+                from app.engines.pdf.convert_ops import PDFConvertService
+
+                doc = pdfium.PdfDocument(data)
+                try:
+                    ocr_pages: list[tuple[int, str]] = []
+                    for p_idx in range(min(len(doc), ocr_page_cap)):
+                        p_obj = doc[p_idx]
+                        pil_img = p_obj.render(scale=1.6).to_pil().convert("RGB")
+                        p_obj.close()
+                        png_buf = io.BytesIO()
+                        pil_img.save(png_buf, format="PNG")
+                        res = PDFConvertService.ocr_page_image_words(png_buf.getvalue())
+                        joined = "\n".join(
+                            str(line.get("text") or "") for line in res.get("lines", [])
+                        )
+                        ocr_pages.append((p_idx + 1, joined.strip()))
+                        if joined.strip():
+                            used_ocr = True
+                    if used_ocr:
+                        by_page = dict(pages_text)
+                        for pg_no, txt in ocr_pages:
+                            if txt:
+                                by_page[pg_no] = txt
+                        pages_text = sorted(by_page.items(), key=lambda x: x[0])
+                finally:
+                    doc.close()
+            except Exception as exc:
+                logger.debug("Optional OCR fallback skipped: %s", type(exc).__name__)
+        return pages_text, used_ocr
+
+    @staticmethod
+    def chat_with_pdf(
+        data: bytes,
+        *,
+        question: str,
+        max_pages: int = 200,
+    ) -> dict[str, Any]:
+        """Cited local BM25 + entity Q&A assistant across PDF text and scanned OCR pages."""
+        cleaned_q = " ".join(question.split()).strip()
+        if len(cleaned_q) < 2 or len(cleaned_q) > 600:
+            raise BadRequestError(
+                "Question must be between 2 and 600 characters.",
+                code="INVALID_CHAT_QUESTION",
+            )
+
+        pages_text, used_ocr = PDFCompareAndQAService._extract_page_texts_with_ocr_fallback(
+            data, max_pages=max_pages
+        )
+        chunks: list[tuple[int, str]] = []
+        for pg_no, txt in pages_text:
+            if not txt:
+                continue
+            paras = [p.strip() for p in re.split(r"\n{2,}", txt) if len(p.strip()) >= 18]
+            if not paras:
+                paras = [txt]
+            for para in paras:
+                clean_p = re.sub(r"\s+", " ", para).strip()
+                if len(clean_p) <= 460:
+                    chunks.append((pg_no, clean_p))
+                else:
+                    for start in range(0, len(clean_p), 380):
+                        slice_p = clean_p[start : start + 440].strip()
+                        if len(slice_p) >= 24:
+                            chunks.append((pg_no, slice_p))
+
+        q_tokens = [
+            tok
+            for tok in re.findall(r"[a-z0-9]{2,}", cleaned_q.lower())
+            if tok not in _STOPWORDS
+        ]
+        if not q_tokens:
+            q_tokens = re.findall(r"[a-z0-9]+", cleaned_q.lower())
+
+        doc_count = max(1, len(chunks))
+        df: Counter[str] = Counter()
+        chunk_tokens_list: list[list[str]] = []
+        for _pg, ck in chunks:
+            toks = re.findall(r"[a-z0-9]{2,}", ck.lower())
+            chunk_tokens_list.append(toks)
+            for unique_tok in set(toks):
+                df[unique_tok] += 1
+
+        avg_len = (
+            sum(len(t) for t in chunk_tokens_list) / float(doc_count)
+            if chunk_tokens_list
+            else 1.0
+        )
+        q_lower = cleaned_q.lower()
+        scored: list[tuple[float, int, str]] = []
+        for idx, (pg_no, ck) in enumerate(chunks):
+            toks = chunk_tokens_list[idx]
+            tf = Counter(toks)
+            score = 0.0
+            for qt in q_tokens:
+                freq = tf.get(qt, 0)
+                if freq <= 0:
+                    continue
+                idf = math.log((doc_count - df[qt] + 0.5) / (df[qt] + 0.5) + 1.0)
+                denom = freq + 1.2 * (1.0 - 0.75 + 0.75 * (len(toks) / max(1.0, avg_len)))
+                score += idf * ((freq * 2.2) / max(0.01, denom))
+            if len(cleaned_q) >= 6 and q_lower in ck.lower():
+                score += 4.5
+            if score > 0.0:
+                scored.append((score, pg_no, ck))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        top_hits = scored[:4]
+
+        full_text = "\n".join(t for _pg, t in pages_text)
+        extra_notes: list[str] = []
+        if any(k in q_lower for k in ("email", "contact", "mail")):
+            emails = sorted(set(_EMAIL_RE.findall(full_text)))[:10]
+            if emails:
+                extra_notes.append(f"Emails detected: {', '.join(emails)}")
+        if any(
+            k in q_lower
+            for k in ("amount", "price", "cost", "fee", "total", "money", "rs", "$")
+        ):
+            amounts = sorted(set(_CURRENCY_RE.findall(full_text)))[:10]
+            if amounts:
+                extra_notes.append(f"Monetary values found: {', '.join(amounts)}")
+        if any(k in q_lower for k in ("link", "url", "website")):
+            urls = sorted(set(_URL_RE.findall(full_text)))[:8]
+            if urls:
+                extra_notes.append(f"Links found: {', '.join(urls)}")
+
+        if top_hits:
+            bullet_lines = [f"[Page {pg}] {excerpt}" for _s, pg, excerpt in top_hits]
+            if extra_notes:
+                bullet_lines.extend(extra_notes)
+            answer = "\n\n".join(bullet_lines)
+        elif extra_notes:
+            answer = "\n\n".join(extra_notes)
+        elif chunks:
+            fallback = [f"[Page {pg}] {ck}" for pg, ck in chunks[:2]]
+            answer = (
+                f"No exact match found for '{cleaned_q}'. Closest opening excerpts:\n\n"
+                + "\n\n".join(fallback)
+            )
+        else:
+            answer = "This document appears empty or contains unrecognized image content."
+
+        all_words = [
+            w
+            for w in re.findall(r"[A-Za-z][A-Za-z0-9]{3,}", full_text.lower())
+            if w not in _STOPWORDS
+        ]
+        top_kws = [kw for kw, _c in Counter(all_words).most_common(4)]
+        suggestions = [
+            f"What does the document say about {kw}?" for kw in top_kws[:3]
+        ] or [
+            "Summarize the key points in this PDF",
+            "List any dates, amounts, or contacts mentioned",
+        ]
+
+        return {
+            "engine_used": "bm25-local-ocr" if used_ocr else "bm25-local-cited",
+            "page_count": len(pages_text),
+            "ocr_assisted": used_ocr,
+            "answer": answer,
+            "citations": [
+                {"page": pg, "score": round(sc, 2), "excerpt": excerpt}
+                for sc, pg, excerpt in top_hits
+            ],
+            "suggested_questions": suggestions,
+        }
+
+    @staticmethod
+    def generate_study_questions(
+        data: bytes,
+        *,
+        max_questions: int = 8,
+        max_pages: int = 200,
+    ) -> dict[str, Any]:
+        """Generate grounded interactive MCQs and study flashcards directly from PDF clauses."""
+        clamped = max(3, min(20, int(max_questions)))
+        pages_text, used_ocr = PDFCompareAndQAService._extract_page_texts_with_ocr_fallback(
+            data, max_pages=max_pages
+        )
+
+        sentence_entries: list[tuple[int, str]] = []
+        term_pool: list[str] = []
+        seen_terms: set[str] = set()
+
+        for pg_no, txt in pages_text:
+            clean = re.sub(r"\s+", " ", txt).strip()
+            if not clean:
+                continue
+            for sent in _SENTENCE_SPLIT_RE.split(clean):
+                s = sent.strip()
+                if 35 <= len(s) <= 230 and any(c.isalpha() for c in s):
+                    sentence_entries.append((pg_no, s))
+            for cand in re.findall(r"\b(?:[A-Z][A-Za-z0-9-]{3,}|\d{4}|\d+(?:\.\d+)?%)\b", clean):
+                low = cand.lower()
+                if low not in _STOPWORDS and low not in seen_terms:
+                    seen_terms.add(low)
+                    term_pool.append(cand)
+
+        if len(term_pool) < 6:
+            all_words = re.findall(r"\b[A-Za-z]{5,}\b", " ".join(t for _p, t in pages_text))
+            for w in all_words:
+                if w.lower() not in _STOPWORDS and w.lower() not in seen_terms:
+                    seen_terms.add(w.lower())
+                    term_pool.append(w)
+
+        questions: list[dict[str, Any]] = []
+        flashcards: list[dict[str, Any]] = []
+
+        for q_idx, (pg_no, sent) in enumerate(sentence_entries):
+            if len(questions) >= clamped:
+                break
+            candidates = [
+                t
+                for t in term_pool
+                if re.search(rf"\b{re.escape(t)}\b", sent) and len(t) >= 4
+            ]
+            if not candidates:
+                continue
+            answer_term = max(candidates, key=len)
+            distractors = [
+                t
+                for t in term_pool
+                if t.lower() != answer_term.lower()
+                and t.lower() not in answer_term.lower()
+                and answer_term.lower() not in t.lower()
+            ][:3]
+            if len(distractors) < 3:
+                continue
+
+            prompt_sent = re.sub(rf"\b{re.escape(answer_term)}\b", "_____", sent, count=1)
+            options = list(distractors)
+            correct_pos = q_idx % 4
+            options.insert(correct_pos, answer_term)
+
+            questions.append(
+                {
+                    "id": f"q-{len(questions) + 1}",
+                    "type": "mcq",
+                    "prompt": f"Fill in the key term from the document:\n\"{prompt_sent}\"",
+                    "options": options,
+                    "correct_index": correct_pos,
+                    "answer": answer_term,
+                    "explanation": f"Source (Page {pg_no}): {sent}",
+                    "source_page": pg_no,
+                }
+            )
+            flashcards.append(
+                {
+                    "id": f"fc-{len(flashcards) + 1}",
+                    "front": f"Key concept on Page {pg_no} ({answer_term})",
+                    "back": sent,
+                    "source_page": pg_no,
+                }
+            )
+
+        return {
+            "engine_used": "study-quiz-local-ocr" if used_ocr else "study-quiz-local",
+            "page_count": len(pages_text),
+            "ocr_assisted": used_ocr,
+            "question_count": len(questions),
+            "questions": questions,
+            "flashcards": flashcards,
+        }
+
+    @staticmethod
+    def extract_translatable_segments(
+        data: bytes,
+        *,
+        target_language: str = "es",
+        max_pages: int = 60,
+    ) -> dict[str, Any]:
+        """Extract page paragraphs and optionally translate via configured LibreTranslate."""
+        pages_text, used_ocr = PDFCompareAndQAService._extract_page_texts_with_ocr_fallback(
+            data, max_pages=max_pages
+        )
+        segments: list[dict[str, Any]] = []
+        for pg_no, txt in pages_text:
+            clean = txt.strip()
+            if not clean:
+                continue
+            paras = [
+                re.sub(r"\s+", " ", p).strip()
+                for p in re.split(r"\n{2,}", clean)
+                if p.strip()
+            ]
+            segments.append({"page_number": pg_no, "paragraphs": paras[:30]})
+
+        translate_endpoint = (os.getenv("PDFOLIR_TRANSLATE_API_URL") or "").strip()
+        translated_pages: list[dict[str, Any]] = []
+        engine_used = "segment-extractor-for-browser"
+        if translate_endpoint and segments:
+            try:
+                with httpx.Client(timeout=15.0) as client:
+                    for seg in segments[:20]:
+                        joined = "\n\n".join(seg["paragraphs"])[:4500]
+                        resp = client.post(
+                            translate_endpoint,
+                            json={"q": joined, "source": "auto", "target": target_language},
+                        )
+                        if resp.status_code == 200:
+                            body = resp.json()
+                            t_text = str(body.get("translatedText") or "").strip()
+                            if t_text:
+                                translated_pages.append(
+                                    {"page_number": seg["page_number"], "translated_text": t_text}
+                                )
+                if translated_pages:
+                    engine_used = "libretranslate-endpoint"
+            except Exception:
+                translated_pages = []
+
+        return {
+            "engine_used": engine_used,
+            "target_language": target_language,
+            "page_count": len(pages_text),
+            "ocr_assisted": used_ocr,
+            "pages": segments,
+            "translated_pages": translated_pages,
+        }

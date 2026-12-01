@@ -50,7 +50,10 @@ def build_lifespan(
             )
         )
         worker_dispatcher: WorkerDispatcher = (
-            SubprocessWorkerDispatcher()
+            SubprocessWorkerDispatcher(
+                max_concurrent_workers=settings.max_concurrent_workers,
+                queue_timeout_seconds=settings.worker_queue_timeout_seconds,
+            )
             if settings.worker_mode == "subprocess"
             else CeleryWorkerDispatcher(broker_url=settings.redis_url)
         )

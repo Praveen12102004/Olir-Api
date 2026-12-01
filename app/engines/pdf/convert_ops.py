@@ -1,6 +1,7 @@
 """Pure document & PDF conversion engines (Office, Web/HTML, Images, PDF/A, OCR)."""
 
 import csv
+import functools
 import html
 import io
 import ipaddress
@@ -10,6 +11,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import urllib.parse
 import zipfile
@@ -33,6 +35,8 @@ from PIL import Image
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen import canvas as reportlab_canvas
 from reportlab.platypus import (
     Flowable,
     PageBreak,
@@ -47,6 +51,16 @@ from app.core.exceptions import (
     BadRequestError,
     ServiceUnavailableError,
     UnprocessableDocumentError,
+)
+from app.engines.pdf.extended_formats import (
+    convert_epub_to_flowables,
+    convert_hwp_to_flowables,
+    convert_odp_to_flowables,
+    convert_ods_to_flowables,
+    convert_odt_to_flowables,
+    convert_pages_archive,
+    convert_rtf_to_flowables,
+    convert_zip_archive_to_pdf,
 )
 from app.engines.pdf.operations import GeneratedArtifact, _open_unencrypted_reader, make_artifact
 
@@ -292,6 +306,304 @@ def _try_libreoffice_to_pdf(
         if proc.returncode == 0 and out_pdf.is_file():
             return out_pdf.read_bytes()
     return None
+
+
+def _safe_latin1_text(value: str) -> str:
+    """Sanitize OCR glyphs to standard Helvetica Latin-1 safe characters for PDF text streams."""
+    return value.encode("latin-1", "replace").decode("latin-1")
+
+
+_WINRT_OCR_SCRIPT = (
+    "param([string]$ImgPath)\n"
+    "$ErrorActionPreference = 'Stop'\n"
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+    "Add-Type -AssemblyName System.Runtime.WindowsRuntime\n"
+    "$null = [Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]\n"
+    "$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]\n"
+    "$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]\n"
+    "$null = [Windows.Graphics.Imaging.BitmapDecoder, "
+    "Windows.Graphics.Imaging, ContentType=WindowsRuntime]\n"
+    "function AwaitWinRT($op, $resultType) {\n"
+    "  $m = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {\n"
+    "    $ps = $_.GetParameters()\n"
+    "    $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and\n"
+    "      $ps.Count -eq 1 -and $ps[0].ParameterType.Name.StartsWith('IAsyncOperation')\n"
+    "  } | Select-Object -First 1\n"
+    "  return $m.MakeGenericMethod($resultType).Invoke($null, @($op)).GetAwaiter().GetResult()\n"
+    "}\n"
+    "$eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()\n"
+    "if (-not $eng) {\n"
+    "  $langs = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages\n"
+    "  if ($langs -and $langs.Count -gt 0) {\n"
+    "    $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langs[0])\n"
+    "  }\n"
+    "}\n"
+    "if (-not $eng) { exit 2 }\n"
+    "$opFile = [Windows.Storage.StorageFile]::GetFileFromPathAsync($ImgPath)\n"
+    "$file = AwaitWinRT $opFile ([Windows.Storage.StorageFile])\n"
+    "$opStream = $file.OpenAsync([Windows.Storage.FileAccessMode]::Read)\n"
+    "$stream = AwaitWinRT $opStream ([Windows.Storage.Streams.IRandomAccessStream])\n"
+    "try {\n"
+    "  $opDec = [Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)\n"
+    "  $dec = AwaitWinRT $opDec ([Windows.Graphics.Imaging.BitmapDecoder])\n"
+    "  $bmp = AwaitWinRT ($dec.GetSoftwareBitmapAsync()) "
+    "([Windows.Graphics.Imaging.SoftwareBitmap])\n"
+    "  $res = AwaitWinRT ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])\n"
+    "} finally {\n"
+    "  $stream.Dispose()\n"
+    "}\n"
+    "$lines = @()\n"
+    "foreach ($ln in $res.Lines) {\n"
+    "  $words = @()\n"
+    "  foreach ($w in $ln.Words) {\n"
+    "    $r = $w.BoundingRect\n"
+    "    $words += @{\n"
+    "      text = $w.Text; x = [double]$r.X; y = [double]$r.Y\n"
+    "      w = [double]$r.Width; h = [double]$r.Height\n"
+    "    }\n"
+    "  }\n"
+    "  if ($words.Count -gt 0) {\n"
+    "    $lines += @{ words = $words }\n"
+    "  }\n"
+    "}\n"
+    "@{ lines = $lines } | ConvertTo-Json -Depth 6 -Compress\n"
+)
+
+
+def _extract_windows_winrt_ocr_lines(pil_img: Image.Image) -> list[dict[str, Any]] | None:
+    """Use built-in Windows Media OCR when on win32 for <1.5s accurate word/line extraction."""
+    if sys.platform != "win32":
+        return None
+    ps_bin = shutil.which("powershell")
+    if not ps_bin:
+        return None
+
+    img_w = float(max(1, pil_img.width))
+    img_h = float(max(1, pil_img.height))
+    try:
+        with tempfile.TemporaryDirectory(prefix="pdfolir_winrt_") as raw_dir:
+            work_dir = Path(raw_dir)
+            img_path = work_dir / "page.png"
+            script_path = work_dir / "ocr.ps1"
+            pil_img.save(img_path, format="PNG")
+            script_path.write_text(_WINRT_OCR_SCRIPT, encoding="utf-8")
+            proc = subprocess.run(  # noqa: S603
+                [
+                    ps_bin,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-InputFormat",
+                    "None",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script_path),
+                    str(img_path),
+                ],
+                cwd=raw_dir,
+                env={
+                    "PATH": os.environ.get("PATH", ""),
+                    "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
+                    "WINDIR": os.environ.get("WINDIR", r"C:\Windows"),
+                    "TEMP": raw_dir,
+                    "TMP": raw_dir,
+                },
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+            )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        payload = json.loads(proc.stdout.strip())
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+        return None
+
+    raw_lines = payload.get("lines")
+    if not isinstance(raw_lines, list):
+        return None
+
+    results: list[dict[str, Any]] = []
+    for line_entry in raw_lines:
+        words = line_entry.get("words") if isinstance(line_entry, dict) else None
+        if not isinstance(words, list) or not words:
+            continue
+
+        # Split wide column gaps within one visual row into independent editable phrase blocks
+        segments: list[list[dict[str, Any]]] = [[words[0]]]
+        for word in words[1:]:
+            prev = segments[-1][-1]
+            prev_right = float(prev.get("x", 0.0)) + float(prev.get("w", 0.0))
+            curr_x = float(word.get("x", 0.0))
+            avg_h = max(8.0, float(prev.get("h", 12.0)), float(word.get("h", 12.0)))
+            if curr_x - prev_right > avg_h * 2.1:
+                segments.append([word])
+            else:
+                segments[-1].append(word)
+
+        for seg in segments:
+            text_val = " ".join(str(w.get("text") or "").strip() for w in seg).strip()
+            if not text_val:
+                continue
+            x0 = max(
+                0.0,
+                min(0.99, min(float(w.get("x", 0.0)) for w in seg) / img_w - 0.002),
+            )
+            y0 = max(
+                0.0,
+                min(0.99, min(float(w.get("y", 0.0)) for w in seg) / img_h - 0.0015),
+            )
+            x1 = max(
+                x0 + 0.005,
+                min(
+                    1.0,
+                    max(float(w.get("x", 0.0)) + float(w.get("w", 0.0)) for w in seg) / img_w
+                    + 0.002,
+                ),
+            )
+            y1 = max(
+                y0 + 0.005,
+                min(
+                    1.0,
+                    max(float(w.get("y", 0.0)) + float(w.get("h", 0.0)) for w in seg) / img_h
+                    + 0.0015,
+                ),
+            )
+            box_h = y1 - y0
+            results.append(
+                {
+                    "text": text_val,
+                    "x": round(x0, 5),
+                    "y": round(y0, 5),
+                    "width": round(x1 - x0, 5),
+                    "height": round(box_h, 5),
+                    "baseline_y": round(min(1.0, y0 + box_h * 0.80), 5),
+                    "confidence": 0.98,
+                }
+            )
+
+    results.sort(key=lambda b: (round(float(b["baseline_y"]) * 60), float(b["x"])))
+    return results
+
+
+@functools.lru_cache(maxsize=1)
+def _load_rapidocr_engine() -> Any | None:
+    """Lazily initialize offline RapidOCR ONNX inference session if installed."""
+    try:
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    return RapidOCR(det_use_cls=False, use_cls=False, rec_batch_num=32, intra_op_num_threads=4)
+
+
+def _extract_rapidocr_lines(engine: Any, pil_img: Image.Image) -> list[dict[str, Any]]:
+    """Run RapidOCR on a bounded RGB PIL image and return normalized [0..1] line blocks."""
+    img_w = float(max(1, pil_img.width))
+    img_h = float(max(1, pil_img.height))
+    png_buf = io.BytesIO()
+    pil_img.save(png_buf, format="PNG")
+    raw_result, _ = engine(png_buf.getvalue())
+    if not raw_result:
+        return []
+
+    items: list[dict[str, Any]] = []
+    for entry in raw_result:
+        if not isinstance(entry, (list, tuple)) or len(entry) < 3:
+            continue
+        quad, raw_text, raw_conf = entry[0], str(entry[1] or "").strip(), float(entry[2] or 0.0)
+        if not raw_text or raw_conf < 0.25 or not quad:
+            continue
+        xs = [float(pt[0]) for pt in quad]
+        ys = [float(pt[1]) for pt in quad]
+        x0 = max(0.0, min(0.99, min(xs) / img_w - 0.002))
+        y0 = max(0.0, min(0.99, min(ys) / img_h - 0.0015))
+        x1 = max(x0 + 0.005, min(1.0, max(xs) / img_w + 0.002))
+        y1 = max(y0 + 0.005, min(1.0, max(ys) / img_h + 0.0015))
+        box_w = x1 - x0
+        box_h = y1 - y0
+        items.append(
+            {
+                "text": raw_text,
+                "x": round(x0, 5),
+                "y": round(y0, 5),
+                "width": round(box_w, 5),
+                "height": round(box_h, 5),
+                "baseline_y": round(min(1.0, y0 + box_h * 0.80), 5),
+                "confidence": round(raw_conf, 3),
+            }
+        )
+
+    # Sort cleanly top-to-bottom within baseline tolerance, then left-to-right
+    items.sort(key=lambda b: (round(float(b["baseline_y"]) * 60), float(b["x"])))
+    return items
+
+
+def _parse_tesseract_tsv_lines(
+    tsv_output: str,
+    *,
+    img_w: int,
+    img_h: int,
+) -> list[dict[str, Any]]:
+    """Group Tesseract TSV word rows into normalized [0..1] line blocks."""
+    lines_map: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    reader = csv.DictReader(io.StringIO(tsv_output), delimiter="\t")
+    for row in reader:
+        text = str(row.get("text") or "").strip()
+        if not text:
+            continue
+        try:
+            conf = float(row.get("conf") or -1)
+            left = float(row.get("left") or 0)
+            top = float(row.get("top") or 0)
+            width = float(row.get("width") or 0)
+            height = float(row.get("height") or 0)
+        except ValueError:
+            continue
+        if conf < 0 or width <= 0 or height <= 0:
+            continue
+        key = (
+            str(row.get("block_num") or "0"),
+            str(row.get("par_num") or "0"),
+            str(row.get("line_num") or "0"),
+        )
+        lines_map.setdefault(key, []).append(
+            {
+                "text": text,
+                "left": left,
+                "top": top,
+                "right": left + width,
+                "bottom": top + height,
+                "conf": conf / 100.0,
+            }
+        )
+
+    w_denom = float(max(1, img_w))
+    h_denom = float(max(1, img_h))
+    results: list[dict[str, Any]] = []
+    for words in lines_map.values():
+        words.sort(key=lambda w: float(w["left"]))
+        x0 = max(0.0, min(0.99, min(float(w["left"]) for w in words) / w_denom - 0.002))
+        y0 = max(0.0, min(0.99, min(float(w["top"]) for w in words) / h_denom - 0.0015))
+        x1 = max(x0 + 0.005, min(1.0, max(float(w["right"]) for w in words) / w_denom + 0.002))
+        y1 = max(y0 + 0.005, min(1.0, max(float(w["bottom"]) for w in words) / h_denom + 0.0015))
+        box_h = y1 - y0
+        avg_conf = sum(float(w["conf"]) for w in words) / float(len(words))
+        results.append(
+            {
+                "text": " ".join(str(w["text"]) for w in words),
+                "x": round(x0, 5),
+                "y": round(y0, 5),
+                "width": round(x1 - x0, 5),
+                "height": round(box_h, 5),
+                "baseline_y": round(min(1.0, y0 + box_h * 0.80), 5),
+                "confidence": round(avg_conf, 3),
+            }
+        )
+    results.sort(key=lambda b: (round(float(b["baseline_y"]) * 60), float(b["x"])))
+    return results
 
 
 class PDFConvertService:
@@ -776,37 +1088,52 @@ class PDFConvertService:
         output_filename: str = "converted.pdf",
         max_pages: int = 500,
     ) -> tuple[GeneratedArtifact, dict[str, Any]]:
-        """Convert DOCX/XLSX/PPTX to PDF via LibreOffice if installed or pure Python fallback."""
+        """Convert OOXML, OpenDocument, RTF, EPUB, Pages, or HWP/HWPX into clean PDF."""
         fmt = source_format.lower().strip().lstrip(".")
-        if fmt not in {"docx", "xlsx", "pptx"}:
+        allowed = {
+            "docx",
+            "xlsx",
+            "pptx",
+            "odt",
+            "ods",
+            "odp",
+            "rtf",
+            "epub",
+            "pages",
+            "hwp",
+            "hwpx",
+        }
+        if fmt not in allowed:
             raise BadRequestError(
-                f"Unsupported Office input format '{source_format}'. Expected docx, xlsx, pptx.",
+                f"Unsupported Office/document format '{source_format}'.",
                 code="UNSUPPORTED_OFFICE_FORMAT",
             )
 
-        lo_pdf = _try_libreoffice_to_pdf(data, input_ext=fmt)
-        if lo_pdf is not None:
-            reader = pypdf.PdfReader(io.BytesIO(lo_pdf), strict=False)
-            page_count = len(reader.pages)
-            if page_count > max_pages:
-                raise BadRequestError(
-                    f"Converted document has {page_count} pages, exceeding limit ({max_pages}).",
-                    code="PDF_PAGE_LIMIT_EXCEEDED",
+        if fmt in {"docx", "xlsx", "pptx", "odt", "ods", "odp", "rtf", "hwp"}:
+            lo_pdf = _try_libreoffice_to_pdf(data, input_ext=fmt)
+            if lo_pdf is not None:
+                reader = pypdf.PdfReader(io.BytesIO(lo_pdf), strict=False)
+                page_count = len(reader.pages)
+                if page_count > max_pages:
+                    raise BadRequestError(
+                        f"Converted document has {page_count} pages, exceeding "
+                        f"limit ({max_pages}).",
+                        code="PDF_PAGE_LIMIT_EXCEEDED",
+                    )
+                stem = Path(output_filename).stem or "converted"
+                return (
+                    make_artifact(
+                        filename=f"{stem}.pdf",
+                        mime_type="application/pdf",
+                        data=lo_pdf,
+                        page_count=page_count,
+                    ),
+                    {
+                        "source_format": fmt,
+                        "page_count": page_count,
+                        "engine_used": "libreoffice-headless",
+                    },
                 )
-            stem = Path(output_filename).stem or "converted"
-            return (
-                make_artifact(
-                    filename=f"{stem}.pdf",
-                    mime_type="application/pdf",
-                    data=lo_pdf,
-                    page_count=page_count,
-                ),
-                {
-                    "source_format": fmt,
-                    "page_count": page_count,
-                    "engine_used": "libreoffice-headless",
-                },
-            )
 
         styles = getSampleStyleSheet()
         body_style = ParagraphStyle(
@@ -815,9 +1142,62 @@ class PDFConvertService:
         heading_style = ParagraphStyle(
             "OfficeH1", parent=styles["Heading2"], fontSize=13, leading=18, spaceAfter=6
         )
-        flowables: list[Flowable] = []
 
-        if fmt == "docx":
+        if fmt == "pages":
+            return convert_pages_archive(
+                data,
+                output_filename=output_filename,
+                max_pages=max_pages,
+                body_style=body_style,
+                heading_style=heading_style,
+                render_flowables_fn=_render_flowables_to_pdf,
+            )
+
+        flowables: list[Flowable] = []
+        engine_label = "python-structural-fallback"
+
+        if fmt == "odt":
+            flowables = convert_odt_to_flowables(
+                data,
+                body_style=body_style,
+                heading_style=heading_style,
+                build_table_style=_build_pdf_table_style,
+            )
+            engine_label = "python-odf-xml"
+        elif fmt == "ods":
+            flowables = convert_ods_to_flowables(
+                data,
+                body_style=body_style,
+                heading_style=heading_style,
+                build_table_style=_build_pdf_table_style,
+            )
+            engine_label = "python-odf-xml"
+        elif fmt == "odp":
+            flowables = convert_odp_to_flowables(
+                data,
+                body_style=body_style,
+                heading_style=heading_style,
+            )
+            engine_label = "python-odf-xml"
+        elif fmt == "rtf":
+            flowables = convert_rtf_to_flowables(data, body_style=body_style)
+            engine_label = "python-rtf-parser"
+        elif fmt == "epub":
+            flowables = convert_epub_to_flowables(
+                data,
+                html_to_flowables_fn=_sanitized_html_to_flowables,
+                body_style=body_style,
+                heading_style=heading_style,
+            )
+            engine_label = "python-epub-spine"
+        elif fmt in {"hwp", "hwpx"}:
+            flowables, engine_label = convert_hwp_to_flowables(
+                data,
+                ext=fmt,
+                body_style=body_style,
+                heading_style=heading_style,
+            )
+        elif fmt == "docx":
             try:
                 wdoc = docx.Document(io.BytesIO(data))
             except Exception as exc:
@@ -913,8 +1293,26 @@ class PDFConvertService:
             {
                 "source_format": fmt,
                 "page_count": page_count,
-                "engine_used": "python-structural-fallback",
+                "engine_used": engine_label,
             },
+        )
+
+    @staticmethod
+    def zip_to_pdf(
+        data: bytes,
+        *,
+        output_filename: str = "archive_bundle.pdf",
+        max_pages: int = 500,
+    ) -> tuple[GeneratedArtifact, dict[str, Any]]:
+        """Convert and merge supported files inside a ZIP archive into one combined PDF."""
+        return convert_zip_archive_to_pdf(
+            data,
+            office_fn=PDFConvertService.office_to_pdf,
+            markup_fn=PDFConvertService.markup_or_text_to_pdf,
+            images_fn=PDFConvertService.images_to_pdf,
+            render_flowables_fn=_render_flowables_to_pdf,
+            output_filename=output_filename,
+            max_pages=max_pages,
         )
 
     @staticmethod
@@ -1123,6 +1521,101 @@ class PDFConvertService:
         )
 
     @staticmethod
+    def ocr_page_image_words(
+        image_bytes: bytes,
+        *,
+        max_bytes: int = 15 * 1024 * 1024,
+    ) -> dict[str, Any]:
+        """Extract normalized [0..1] line/word boxes from a rendered page image via offline OCR."""
+        if not image_bytes:
+            raise BadRequestError("Empty page image uploaded for OCR.", code="EMPTY_IMAGE_INPUT")
+        if len(image_bytes) > max_bytes:
+            raise BadRequestError(
+                "Rendered page image exceeds size limit for single-page OCR.",
+                code="IMAGE_TOO_LARGE",
+            )
+
+        try:
+            probe = Image.open(io.BytesIO(image_bytes))
+            probe.verify()
+            pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        except Exception as exc:
+            raise UnprocessableDocumentError(
+                "Uploaded page image could not be decoded for OCR.",
+                code="INVALID_IMAGE_INPUT",
+            ) from exc
+
+        if pil_img.width * pil_img.height > 25_000_000:
+            raise BadRequestError(
+                "Uploaded page image dimensions exceed safety cap.",
+                code="IMAGE_DIMENSIONS_EXCEEDED",
+            )
+
+        max_dim = max(pil_img.width, pil_img.height)
+        if max_dim > 1800:
+            scale = 1800.0 / float(max_dim)
+            pil_img = pil_img.resize(
+                (max(1, int(pil_img.width * scale)), max(1, int(pil_img.height * scale))),
+                Image.Resampling.LANCZOS,
+            )
+
+        winrt_lines = _extract_windows_winrt_ocr_lines(pil_img)
+        if winrt_lines is not None:
+            return {
+                "page_width_px": pil_img.width,
+                "page_height_px": pil_img.height,
+                "engine_used": "windows-winrt-ocr",
+                "line_count": len(winrt_lines),
+                "lines": winrt_lines,
+            }
+
+        engine = _load_rapidocr_engine()
+        if engine is not None:
+            lines = _extract_rapidocr_lines(engine, pil_img)
+            return {
+                "page_width_px": pil_img.width,
+                "page_height_px": pil_img.height,
+                "engine_used": "rapidocr-onnxruntime",
+                "line_count": len(lines),
+                "lines": lines,
+            }
+
+        tesseract_bin = shutil.which("tesseract")
+        if not tesseract_bin:
+            raise ServiceUnavailableError(
+                "Neither RapidOCR nor Tesseract OCR engine is installed on this host.",
+                code="OCR_ENGINE_UNAVAILABLE",
+            )
+
+        with tempfile.TemporaryDirectory(prefix="pdfolir_page_ocr_") as raw_dir:
+            img_path = Path(raw_dir) / "page.png"
+            pil_img.save(img_path, format="PNG")
+            proc = subprocess.run(  # noqa: S603
+                [tesseract_bin, str(img_path), "stdout", "--psm", "6", "tsv"],
+                cwd=raw_dir,
+                env={"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise UnprocessableDocumentError(
+                    "Tesseract page OCR failed cleanly.",
+                    code="OCR_PROCESSING_FAILED",
+                )
+            lines = _parse_tesseract_tsv_lines(
+                proc.stdout, img_w=pil_img.width, img_h=pil_img.height
+            )
+            return {
+                "page_width_px": pil_img.width,
+                "page_height_px": pil_img.height,
+                "engine_used": "tesseract-cli",
+                "line_count": len(lines),
+                "lines": lines,
+            }
+
+    @staticmethod
     def ocr_pdf(
         data: bytes,
         *,
@@ -1130,58 +1623,132 @@ class PDFConvertService:
         output_filename: str = "searchable_ocr.pdf",
         max_pages: int = 100,
     ) -> tuple[GeneratedArtifact, dict[str, Any]]:
-        """Run isolated Tesseract OCR per page cleanly; raise typed error when binary absent."""
-        tesseract_bin = shutil.which("tesseract")
-        if not tesseract_bin:
-            raise ServiceUnavailableError(
-                "Tesseract OCR engine is not installed on this host. "
-                "Run PDFOLIR inside Docker or install tesseract-ocr locally to enable OCR.",
-                code="OCR_ENGINE_UNAVAILABLE",
-            )
-
+        """Run isolated OCR per page using Tesseract CLI or RapidOCR ONNX fallback."""
         filtered_chars = [ch for ch in language if ch.isalnum() or ch in {"+", "_", "-"}]
         clean_lang = "".join(filtered_chars) or "eng"
         reader = _open_unencrypted_reader(data, max_pages=max_pages)
         page_count = len(reader.pages)
 
-        writer = pypdf.PdfWriter()
-        with tempfile.TemporaryDirectory(prefix="pdfolir_ocr_") as raw_dir:
-            work_dir = Path(raw_dir)
-            pdf_doc = pdfium.PdfDocument(data)
-            try:
-                for p_idx in range(len(pdf_doc)):
-                    page_obj = pdf_doc[p_idx]
-                    pil_img = page_obj.render(scale=2.0).to_pil().convert("RGB")
-                    page_obj.close()
+        tesseract_bin = shutil.which("tesseract")
+        if tesseract_bin:
+            writer = pypdf.PdfWriter()
+            with tempfile.TemporaryDirectory(prefix="pdfolir_ocr_") as raw_dir:
+                work_dir = Path(raw_dir)
+                pdf_doc = pdfium.PdfDocument(data)
+                try:
+                    for p_idx in range(len(pdf_doc)):
+                        page_obj = pdf_doc[p_idx]
+                        pil_img = page_obj.render(scale=2.0).to_pil().convert("RGB")
+                        page_obj.close()
 
-                    img_path = work_dir / f"page_{p_idx + 1}.png"
-                    out_base = work_dir / f"ocr_{p_idx + 1}"
-                    pil_img.save(img_path, format="PNG")
-                    proc = subprocess.run(  # noqa: S603
-                        [tesseract_bin, str(img_path), str(out_base), "-l", clean_lang, "pdf"],
-                        cwd=str(work_dir),
-                        env={"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8"},
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                        check=False,
-                    )
-                    out_pdf_path = work_dir / f"ocr_{p_idx + 1}.pdf"
-                    if proc.returncode != 0 or not out_pdf_path.is_file():
-                        raise UnprocessableDocumentError(
-                            f"Tesseract OCR failed on page {p_idx + 1}.",
-                            code="OCR_PROCESSING_FAILED",
+                        img_path = work_dir / f"page_{p_idx + 1}.png"
+                        out_base = work_dir / f"ocr_{p_idx + 1}"
+                        pil_img.save(img_path, format="PNG")
+                        proc = subprocess.run(  # noqa: S603
+                            [
+                                tesseract_bin,
+                                str(img_path),
+                                str(out_base),
+                                "-l",
+                                clean_lang,
+                                "pdf",
+                            ],
+                            cwd=str(work_dir),
+                            env={"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8"},
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                            check=False,
                         )
-                    page_reader = pypdf.PdfReader(
-                        io.BytesIO(out_pdf_path.read_bytes()), strict=False
-                    )
-                    for r_page in page_reader.pages:
-                        writer.add_page(r_page)
-            finally:
-                pdf_doc.close()
+                        out_pdf_path = work_dir / f"ocr_{p_idx + 1}.pdf"
+                        if proc.returncode != 0 or not out_pdf_path.is_file():
+                            raise UnprocessableDocumentError(
+                                f"Tesseract OCR failed on page {p_idx + 1}.",
+                                code="OCR_PROCESSING_FAILED",
+                            )
+                        page_reader = pypdf.PdfReader(
+                            io.BytesIO(out_pdf_path.read_bytes()), strict=False
+                        )
+                        for r_page in page_reader.pages:
+                            writer.add_page(r_page)
+                finally:
+                    pdf_doc.close()
+
+            out_buf = io.BytesIO()
+            writer.write(out_buf)
+            stem = Path(output_filename).stem or "searchable_ocr"
+            return (
+                make_artifact(
+                    filename=f"{stem}.pdf",
+                    mime_type="application/pdf",
+                    data=out_buf.getvalue(),
+                    page_count=page_count,
+                ),
+                {"page_count": page_count, "language": clean_lang, "engine_used": "tesseract-cli"},
+            )
+
+        engine = _load_rapidocr_engine()
+        use_winrt = sys.platform == "win32" and shutil.which("powershell") is not None
+        if not use_winrt and engine is None:
+            raise ServiceUnavailableError(
+                "Tesseract OCR binary and RapidOCR engine are unavailable on this host. "
+                "Install rapidocr-onnxruntime or tesseract-ocr locally to enable OCR.",
+                code="OCR_ENGINE_UNAVAILABLE",
+            )
 
         out_buf = io.BytesIO()
-        writer.write(out_buf)
+        pdf_canvas = reportlab_canvas.Canvas(out_buf)
+        total_recognized_lines = 0
+        engine_used_label = "rapidocr-onnxruntime"
+        pdf_doc = pdfium.PdfDocument(data)
+        try:
+            for p_idx in range(len(pdf_doc)):
+                page_obj = pdf_doc[p_idx]
+                w_pt, h_pt = page_obj.get_size()
+                page_w = max(72.0, float(w_pt))
+                page_h = max(72.0, float(h_pt))
+                pil_img = page_obj.render(scale=2.0).to_pil().convert("RGB")
+                page_obj.close()
+
+                pdf_canvas.setPageSize((page_w, page_h))
+                pdf_canvas.drawImage(ImageReader(pil_img), 0, 0, width=page_w, height=page_h)
+
+                winrt_page_lines = _extract_windows_winrt_ocr_lines(pil_img)
+                if winrt_page_lines is not None:
+                    lines = winrt_page_lines
+                    engine_used_label = "windows-winrt-ocr"
+                elif engine is not None:
+                    lines = _extract_rapidocr_lines(engine, pil_img)
+                else:
+                    raise ServiceUnavailableError(
+                        "Tesseract OCR binary and RapidOCR engine are unavailable on this host.",
+                        code="OCR_ENGINE_UNAVAILABLE",
+                    )
+                total_recognized_lines += len(lines)
+                for line in lines:
+                    safe_txt = _safe_latin1_text(str(line["text"]))
+                    if not safe_txt.strip():
+                        continue
+                    font_size = max(5.0, min(64.0, float(line["height"]) * page_h * 0.85))
+                    draw_x = float(line["x"]) * page_w
+                    draw_y = max(2.0, page_h - float(line["baseline_y"]) * page_h)
+                    target_w = max(8.0, float(line["width"]) * page_w)
+                    raw_w = max(1.0, pdf_canvas.stringWidth(safe_txt, "Helvetica", font_size))
+                    horiz_scale = max(35.0, min(250.0, (target_w / raw_w) * 100.0))
+
+                    text_obj = pdf_canvas.beginText()
+                    text_obj.setTextOrigin(draw_x, draw_y)
+                    text_obj.setFont("Helvetica", font_size)
+                    text_obj.setHorizScale(horiz_scale)
+                    text_obj.setTextRenderMode(3)
+                    text_obj.textOut(safe_txt)
+                    pdf_canvas.drawText(text_obj)
+
+                pdf_canvas.showPage()
+        finally:
+            pdf_doc.close()
+
+        pdf_canvas.save()
         stem = Path(output_filename).stem or "searchable_ocr"
         return (
             make_artifact(
@@ -1190,5 +1757,10 @@ class PDFConvertService:
                 data=out_buf.getvalue(),
                 page_count=page_count,
             ),
-            {"page_count": page_count, "language": clean_lang, "engine_used": "tesseract-cli"},
+            {
+                "page_count": page_count,
+                "language": clean_lang,
+                "engine_used": engine_used_label,
+                "recognized_lines": total_recognized_lines,
+            },
         )
